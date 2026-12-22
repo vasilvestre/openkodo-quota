@@ -1,0 +1,4 @@
+/target
+/.omo/
+.tear-failures/
+/dist/

@@ -1,0 +1,37 @@
+[package]
+name = "openkodo-quota"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "311cae719ff747100b34e2adf71ef495f458f6ea" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "311cae719ff747100b34e2adf71ef495f458f6ea" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+rusqlite = { version = "0.41", features = ["bundled"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+anytaskbar = { git = "https://github.com/vasilvestre/anytaskbar", rev = "66aa83692e07eb4356c9c158a0621b05af459d4b" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }
+
+[profile.dev]
+opt-level = 0
+
+[profile.release]
+strip = true
