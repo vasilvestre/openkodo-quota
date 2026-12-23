@@ -4,6 +4,7 @@
 
 //! OpenKodo quota tray app, built with the Rune UI framework.
 
+#[cfg(target_os = "linux")]
 mod applet;
 mod history;
 mod i18n;
@@ -768,9 +769,12 @@ fn main() {
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console();
 
-    if applet::is_applet() {
-        applet::run();
-        return;
+    #[cfg(target_os = "linux")]
+    {
+        if applet::is_applet() {
+            applet::run();
+            return;
+        }
     }
 
     if std::env::args().any(|a| a == "--probe") {
