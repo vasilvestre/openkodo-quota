@@ -112,8 +112,14 @@ fn init() -> WidgetState {
     build_state(&settings, lang, None, None)
 }
 
+#[allow(unsafe_code)]
 /// Runs the panel applet window: draws the shared anytaskbar widget with live quota data.
 pub fn run() {
+    // GPU warm-up opens its own Wayland connection when WAYLAND_DISPLAY is set, which consumes
+    // WAYLAND_SOCKET and turns the panel applet into a floating window. The panel socket alone
+    // is enough, so hide the session display name before Rune starts its threads.
+    // SAFETY: the applet process is still single-threaded here.
+    unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     let settings = history::load_settings();
     let lang = i18n::resolve(settings.language);
     let height = anytaskbar::cosmic_applet_height().unwrap_or(32.0);
