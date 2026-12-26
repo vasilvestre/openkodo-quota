@@ -1085,26 +1085,56 @@ pub(crate) fn make_widget_state(
             (&usage.weekly, Window::Weekly),
             (&usage.monthly, Window::Monthly),
         ];
-        for (i, (meter, window)) in meters.iter().enumerate() {
-            if !flags[i] {
-                continue;
-            }
-            let used = if meter.rate_limited() {
+        let meter_used = |meter: &Meter| {
+            if meter.rate_limited() {
                 100
             } else {
                 meter.used()
-            };
-            let severity = Severity::for_percent(
-                used,
-                meter.rate_limited(),
-                settings.warn_at,
-                settings.critical_at,
-            );
+            }
+        };
+        let enabled: Vec<(&Meter, Window)> = meters
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| flags[*i])
+            .map(|(_, item)| item)
+            .collect();
+        // A full window blocks the others: show only the one that lifts last, with its reset
+        // countdown instead of a 100 % that carries no more information.
+        let blocker = enabled
+            .iter()
+            .copied()
+            .filter(|&(meter, _)| meter_used(meter) >= 100)
+            .max_by_key(|&(meter, _)| meter.resets_at());
+        if let Some((meter, window)) = blocker {
+            let value = meter
+                .resets_at()
+                .map(|at| view::until_text(at, lang))
+                .unwrap_or_else(|| "100 %".to_string());
             entries.push(anytaskbar::Entry {
-                badge: window_badge(lang, *window).to_string(),
-                value: format!("{} %", used),
-                severity: widget_severity(severity),
+                badge: window_badge(lang, window).to_string(),
+                value,
+                severity: anytaskbar::Severity::Critical,
             });
+        } else {
+            // A 0 % window adds nothing while another window is in use.
+            let any_used = enabled.iter().any(|&(meter, _)| meter_used(meter) > 0);
+            for (meter, window) in enabled {
+                let used_pct = meter_used(meter);
+                if any_used && used_pct == 0 {
+                    continue;
+                }
+                let severity = Severity::for_percent(
+                    used_pct,
+                    meter.rate_limited(),
+                    settings.warn_at,
+                    settings.critical_at,
+                );
+                entries.push(anytaskbar::Entry {
+                    badge: window_badge(lang, window).to_string(),
+                    value: format!("{} %", used_pct),
+                    severity: widget_severity(severity),
+                });
+            }
         }
     } else {
         placeholder = Some("chargement…");
@@ -1900,9 +1930,12 @@ mod tests {
         assert_eq!(state.entries[0].badge, "5H");
         assert_eq!(state.entries[0].value, "31 %");
 
-        // A rate-limited window shows 100 % in the critical colour.
+        // A full monthly window hides the short windows and shows when it resets.
+        let reset = Utc::now() + chrono::Duration::days(5) + chrono::Duration::hours(3);
         let mut limited = demo_usage();
-        limited.weekly.status = "rate-limited".into();
+        limited.monthly.status = "rate-limited".into();
+        limited.monthly.percent = 100;
+        limited.monthly.resets_at = reset.to_rfc3339();
         let mut s2 = loaded_state(Some(limited), None);
         s2.settings = Settings {
             language: Language::Fr,
@@ -1910,9 +1943,40 @@ mod tests {
         };
         s2.error = None;
         let state = build_widget_state(&s2);
-        let weekly = state.entries.iter().find(|e| e.badge == "S").unwrap();
-        assert_eq!(weekly.value, "100 %");
-        assert_eq!(weekly.severity, anytaskbar::Severity::Critical);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].badge, "M");
+        assert_eq!(state.entries[0].value, view::until_text(reset, Lang::Fr));
+        assert_eq!(state.entries[0].severity, anytaskbar::Severity::Critical);
+
+        // A full weekly window hides a 0 % rolling window.
+        let mut limited = demo_usage();
+        limited.rolling.percent = 0;
+        limited.weekly.percent = 100;
+        limited.weekly.resets_at = reset.to_rfc3339();
+        let mut s3 = loaded_state(Some(limited), None);
+        s3.settings = Settings {
+            language: Language::Fr,
+            ..Settings::default()
+        };
+        s3.error = None;
+        let state = build_widget_state(&s3);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].badge, "S");
+        assert_eq!(state.entries[0].value, view::until_text(reset, Lang::Fr));
+        assert_eq!(state.entries[0].severity, anytaskbar::Severity::Critical);
+
+        // A 0 % window adds nothing while another window is in use.
+        let mut partial = demo_usage();
+        partial.rolling.percent = 0;
+        let mut s4 = loaded_state(Some(partial), None);
+        s4.settings = Settings {
+            language: Language::Fr,
+            ..Settings::default()
+        };
+        s4.error = None;
+        let state = build_widget_state(&s4);
+        let badges: Vec<&str> = state.entries.iter().map(|e| e.badge.as_str()).collect();
+        assert_eq!(badges, vec!["S", "M"]);
 
         // Error and loading states show a placeholder instead of stale numbers.
         let mut err = loaded_state(None, Some("401".into()));
