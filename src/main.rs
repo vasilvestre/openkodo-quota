@@ -30,6 +30,8 @@ use rune_notify::{Identity, Notification};
 
 const APP_ID: &str = "dev.vasilvestre.openkodo-quota";
 const PANEL_SIZE: (f32, f32) = (360.0, 652.0);
+/// Set by the COSMIC applet so its panel window attaches to the panel edge.
+const PANEL_EDGE_ENV: &str = "QUOTA_PANEL_EDGE";
 
 /// Timestamp (unix ms) of the last focus loss, used to tell a tray click apart from a toggle.
 static LAST_BLUR_MS: AtomicU64 = AtomicU64::new(0);
@@ -999,6 +1001,10 @@ pub fn selected_display_key(s: &State) -> Option<String> {
 /// Top-left corner of the panel in physical desktop pixels, from the work area of the chosen
 /// display (which excludes the taskbar on Windows).
 pub fn panel_origin(s: &State) -> (i32, i32) {
+    panel_origin_for_edge(s, std::env::var(PANEL_EDGE_ENV).ok().as_deref())
+}
+
+fn panel_origin_for_edge(s: &State, edge: Option<&str>) -> (i32, i32) {
     let (wx, wy, ww, wh, scale) = match chosen_display(s) {
         Some(d) => (d.work_x, d.work_y, d.work_w, d.work_h, d.scale),
         None => (0.0, 0.0, 1920.0, 1040.0, 1.0),
@@ -1006,16 +1012,24 @@ pub fn panel_origin(s: &State) -> (i32, i32) {
     let pw = PANEL_SIZE.0 as f64 * scale;
     let ph = PANEL_SIZE.1 as f64 * scale;
     let gap = 8.0 * scale;
-    let x = match s.settings.align_x {
+    let mut x = match s.settings.align_x {
         AlignX::Start => wx + gap,
         AlignX::Center => wx + (ww - pw) / 2.0,
         AlignX::End => wx + ww - pw - gap,
     };
-    let y = match s.settings.align_y {
+    let mut y = match s.settings.align_y {
         AlignY::Top => wy + gap,
         AlignY::Center => wy + (wh - ph) / 2.0,
         AlignY::Bottom => wy + wh - ph - gap,
     };
+    // An applet on a COSMIC panel sits on that edge; keep the panel window against it.
+    match edge {
+        Some("Top") => y = wy + gap,
+        Some("Bottom") => y = wy + wh - ph - gap,
+        Some("Left") => x = wx + gap,
+        Some("Right") => x = wx + ww - pw - gap,
+        _ => {}
+    }
     (x.round() as i32, y.round() as i32)
 }
 
@@ -1661,6 +1675,29 @@ mod tests {
         // A saved screen that was unplugged falls back to the primary display.
         s.settings.screen = Some(r"\\.\DISPLAY9".into());
         assert_eq!(selected_display_key(&s), Some(r"\\.\DISPLAY1".to_string()));
+    }
+
+    #[test]
+    fn panel_origin_attaches_to_the_cosmic_panel_edge() {
+        let mut s = loaded_state(Some(demo_usage()), None);
+        s.displays = fake_displays();
+        s.settings.align_x = AlignX::End;
+        s.settings.align_y = AlignY::Bottom;
+
+        // Top panel: the window sits just below the top bar, keeping the horizontal alignment.
+        assert_eq!(
+            panel_origin_for_edge(&s, Some("Top")),
+            (1920 - 360 - 8, 8)
+        );
+        assert_eq!(
+            panel_origin_for_edge(&s, Some("Bottom")),
+            (1920 - 360 - 8, 1032 - 652 - 8)
+        );
+
+        s.settings.align_x = AlignX::Start;
+        s.settings.align_y = AlignY::Top;
+        assert_eq!(panel_origin_for_edge(&s, Some("Left")), (8, 8));
+        assert_eq!(panel_origin_for_edge(&s, Some("Right")), (1920 - 360 - 8, 8));
     }
 
     #[test]
