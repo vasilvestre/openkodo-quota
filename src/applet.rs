@@ -26,6 +26,7 @@ pub fn is_applet() -> bool {
 fn open_panel_pressed() -> OnPress {
     Arc::new(|| {
         if let Ok(exe) = std::env::current_exe() {
+            let anchor = std::env::var("COSMIC_PANEL_ANCHOR").ok();
             let mut command = std::process::Command::new(exe);
             command.arg("--open");
             // The panel's compositor socket and settings belong to the applet, not the standalone app.
@@ -41,6 +42,10 @@ fn open_panel_pressed() -> OnPress {
                 "X_MINIMIZE_APPLET",
             ] {
                 command.env_remove(key);
+            }
+            // The panel window sits against the COSMIC panel edge instead of the default corner.
+            if let Some(anchor) = anchor {
+                command.env(crate::PANEL_EDGE_ENV, anchor);
             }
             if let Ok(mut child) = command.spawn() {
                 // Reap the child so clicks do not leave zombies under the panel.
