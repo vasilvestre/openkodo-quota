@@ -14,7 +14,7 @@ serde_json = "1"
 chrono = "0.4"
 rusqlite = { version = "0.41", features = ["bundled"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-anytaskbar = { git = "https://github.com/vasilvestre/anytaskbar", rev = "66aa83692e07eb4356c9c158a0621b05af459d4b" }
+anytaskbar = { git = "https://github.com/vasilvestre/anytaskbar", rev = "ef0638d7631924dcbb5ebbdcdb507a0a8e019076" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "anytaskbar"
 version = "0.1.0"
-source = "git+https://github.com/vasilvestre/anytaskbar?rev=66aa83692e07eb4356c9c158a0621b05af459d4b#66aa83692e07eb4356c9c158a0621b05af459d4b"
+source = "git+https://github.com/vasilvestre/anytaskbar?rev=ef0638d7631924dcbb5ebbdcdb507a0a8e019076#ef0638d7631924dcbb5ebbdcdb507a0a8e019076"
 dependencies = [
  "rune",
  "windows-sys 0.61.2",
