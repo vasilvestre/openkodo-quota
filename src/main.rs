@@ -37,6 +37,8 @@ const PANEL_SIZE: (f32, f32) = (360.0, 652.0);
 const PANEL_EDGE_ENV: &str = "QUOTA_PANEL_EDGE";
 /// Height in points of the COSMIC panel band the applet sits in.
 const PANEL_HEIGHT_ENV: &str = "QUOTA_PANEL_HEIGHT";
+/// Horizontal alignment of the COSMIC panel wing that holds the applet.
+const PANEL_ALIGN_ENV: &str = "QUOTA_PANEL_ALIGN";
 
 /// Timestamp (unix ms) of the last focus loss, used to tell a tray click apart from a toggle.
 static LAST_BLUR_MS: AtomicU64 = AtomicU64::new(0);
@@ -1208,10 +1210,16 @@ pub fn panel_origin(s: &State) -> (i32, i32) {
     let band = std::env::var(PANEL_HEIGHT_ENV)
         .ok()
         .and_then(|value| value.parse::<f64>().ok());
-    panel_origin_for_edge(s, edge.as_deref(), band)
+    let align = std::env::var(PANEL_ALIGN_ENV).ok();
+    panel_origin_for_edge(s, edge.as_deref(), band, align.as_deref())
 }
 
-fn panel_origin_for_edge(s: &State, edge: Option<&str>, band: Option<f64>) -> (i32, i32) {
+fn panel_origin_for_edge(
+    s: &State,
+    edge: Option<&str>,
+    band: Option<f64>,
+    align: Option<&str>,
+) -> (i32, i32) {
     let (wx, wy, ww, wh, px, py, sw, sh, scale) = match chosen_display(s) {
         Some(d) => (
             d.work_x, d.work_y, d.work_w, d.work_h, d.pos_x, d.pos_y, d.size_w, d.size_h,
@@ -1222,7 +1230,13 @@ fn panel_origin_for_edge(s: &State, edge: Option<&str>, band: Option<f64>) -> (i
     let pw = PANEL_SIZE.0 as f64 * scale;
     let ph = PANEL_SIZE.1 as f64 * scale;
     let gap = 8.0 * scale;
-    let mut x = match s.settings.align_x {
+    let align_x = match align {
+        Some("start") => AlignX::Start,
+        Some("center") => AlignX::Center,
+        Some("end") => AlignX::End,
+        _ => s.settings.align_x,
+    };
+    let mut x = match align_x {
         AlignX::Start => wx + gap,
         AlignX::Center => wx + (ww - pw) / 2.0,
         AlignX::End => wx + ww - pw - gap,
@@ -1274,6 +1288,7 @@ fn place_panel(handle: &PanelHandle, s: &State, x: i32, y: i32) {
 /// Hides the panel and records that it is closed.
 pub fn close_panel(s: &mut State, tx: &mut Tx) {
     if let Some(panel) = &s.panel {
+        panel.hide();
         panel.set_visible(false);
     }
     tx.close_window();
@@ -1943,21 +1958,30 @@ mod tests {
 
         // Top panel (32 pt): the window sits just below the top bar, keeping the horizontal alignment.
         assert_eq!(
-            panel_origin_for_edge(&s, Some("Top"), Some(32.0)),
+            panel_origin_for_edge(&s, Some("Top"), Some(32.0), None),
             (1920 - 360 - 8, 40)
         );
         // The fake work area already stops above the bottom edge, so do not add the band twice.
         assert_eq!(
-            panel_origin_for_edge(&s, Some("Bottom"), Some(32.0)),
+            panel_origin_for_edge(&s, Some("Bottom"), Some(32.0), None),
             (1920 - 360 - 8, 1032 - 652 - 8)
         );
 
         s.settings.align_x = AlignX::Start;
         s.settings.align_y = AlignY::Top;
-        assert_eq!(panel_origin_for_edge(&s, Some("Left"), Some(32.0)), (40, 8));
         assert_eq!(
-            panel_origin_for_edge(&s, Some("Right"), Some(32.0)),
+            panel_origin_for_edge(&s, Some("Left"), Some(32.0), None),
+            (40, 8)
+        );
+        assert_eq!(
+            panel_origin_for_edge(&s, Some("Right"), Some(32.0), None),
             (1920 - 32 - 360 - 8, 8)
+        );
+
+        // The panel follows the COSMIC applet wing even when the saved alignment says otherwise.
+        assert_eq!(
+            panel_origin_for_edge(&s, Some("Top"), Some(32.0), Some("start")),
+            (8, 40)
         );
     }
 
