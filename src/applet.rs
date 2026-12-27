@@ -23,6 +23,28 @@ pub fn is_applet() -> bool {
     std::env::args().any(|arg| arg == "--applet")
 }
 
+/// Horizontal alignment of the panel under the COSMIC applet wing that holds it.
+fn panel_wing_align() -> Option<&'static str> {
+    let applet = "dev.vasilvestre.OpenKodoQuotaApplet";
+    let name = std::env::var("COSMIC_PANEL_NAME").ok()?;
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
+    let dir = config.join(format!("cosmic/com.system76.CosmicPanel.{name}/v1"));
+    if let Ok(center) = std::fs::read_to_string(dir.join("plugins_center"))
+        && center.contains(applet)
+    {
+        return Some("center");
+    }
+    let wings = std::fs::read_to_string(dir.join("plugins_wings")).ok()?;
+    let at = wings.find(applet)?;
+    // The left wing list comes first, then the right wing list.
+    let split = wings.find("],").unwrap_or(wings.len());
+    Some(if at < split { "start" } else { "end" })
+}
+
 fn open_panel_pressed() -> OnPress {
     Arc::new(|| {
         if let Ok(exe) = std::env::current_exe() {
@@ -50,6 +72,9 @@ fn open_panel_pressed() -> OnPress {
             }
             if let Some(height) = height {
                 command.env(crate::PANEL_HEIGHT_ENV, height.to_string());
+            }
+            if let Some(align) = panel_wing_align() {
+                command.env(crate::PANEL_ALIGN_ENV, align);
             }
             if let Ok(mut child) = command.spawn() {
                 // Reap the child so clicks do not leave zombies under the panel.
