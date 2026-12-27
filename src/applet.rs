@@ -54,26 +54,27 @@ fn open_panel_pressed() -> OnPress {
 
 /// Approximate content width in points for the widget row, used to size the panel cell.
 fn content_width(state: &WidgetState) -> f32 {
+    const CHAR_WIDTH: f32 = 8.5;
     let title: f32 = state
         .title
         .as_ref()
-        .map_or(0.0, |title| title.chars().count() as f32 * 7.0 + 10.0);
+        .map_or(0.0, |title| title.chars().count() as f32 * CHAR_WIDTH + 10.0);
     let entries: f32 = state
         .entries
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             let gap = if index == 0 { 0.0 } else { 10.0 };
-            gap + entry.badge.chars().count() as f32 * 7.5
+            gap + entry.badge.chars().count() as f32 * CHAR_WIDTH
                 + 4.0
-                + entry.value.chars().count() as f32 * 8.5
+                + entry.value.chars().count() as f32 * CHAR_WIDTH
         })
         .sum();
     let placeholder: f32 = if state.entries.is_empty() {
         state
             .placeholder
             .as_ref()
-            .map_or(48.0, |text| text.chars().count() as f32 * 7.5)
+            .map_or(48.0, |text| text.chars().count() as f32 * CHAR_WIDTH)
     } else {
         0.0
     };
