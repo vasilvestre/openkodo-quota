@@ -87,8 +87,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         false,
                         &t,
                         dark,
-                        |_s: &mut State, tx: &mut rune::Tx| {
-                            tx.close_window();
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            crate::close_panel(s, tx);
                         },
                     )),
             )
@@ -137,8 +137,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         false,
                         &t,
                         dark,
-                        |_s: &mut State, tx: &mut rune::Tx| {
-                            tx.close_window();
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            crate::close_panel(s, tx);
                         },
                     )),
             )
