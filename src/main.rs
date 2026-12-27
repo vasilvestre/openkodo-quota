@@ -12,7 +12,7 @@ mod icon;
 mod openkodo;
 mod view;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,18 +23,25 @@ use history::{AlertMark, AlertState, AlignX, AlignY, History, Sample, Settings, 
 use i18n::{Lang, t, window_badge};
 use icon::{Severity, Window};
 use rune::{
-    App, AppHandle, AppSpec, NativeDisplayId, Tray, TrayEvent, TrayItem, TraySpec, Tx,
-    WindowOptions,
+    App, AppHandle, AppSpec, DisplayTarget, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, Tray, TrayEvent, TrayItem,
+    TraySpec, Tx,
 };
+#[cfg(not(target_os = "linux"))]
+use rune::WindowOptions;
 use rune_notify::{Identity, Notification};
 
 const APP_ID: &str = "dev.vasilvestre.openkodo-quota";
 const PANEL_SIZE: (f32, f32) = (360.0, 652.0);
 /// Set by the COSMIC applet so its panel window attaches to the panel edge.
 const PANEL_EDGE_ENV: &str = "QUOTA_PANEL_EDGE";
+/// Height in points of the COSMIC panel band the applet sits in.
+const PANEL_HEIGHT_ENV: &str = "QUOTA_PANEL_HEIGHT";
 
 /// Timestamp (unix ms) of the last focus loss, used to tell a tray click apart from a toggle.
 static LAST_BLUR_MS: AtomicU64 = AtomicU64::new(0);
+/// Set by `--open` so the first panel open waits for the displays to be known.
+static PENDING_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One connected display, reduced to what the panel position and settings need.
 #[derive(Debug, Clone)]
@@ -108,6 +115,67 @@ impl DisplayInfo {
     }
 }
 
+/// Handle to the panel window or overlay, so state changes can move and open it everywhere.
+#[derive(Clone)]
+pub enum PanelHandle {
+    Window(AppHandle<State>),
+    Overlay {
+        slot: Arc<Mutex<Option<OverlayHandle<State>>>>,
+        visible: Arc<AtomicBool>,
+    },
+}
+
+impl PanelHandle {
+    pub fn update(&self, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
+        match self {
+            PanelHandle::Window(handle) => handle.update(f),
+            PanelHandle::Overlay { slot, .. } => {
+                if let Some(handle) = slot.lock().ok().and_then(|guard| guard.clone()) {
+                    handle.update(f);
+                }
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        match self {
+            PanelHandle::Window(handle) => handle.is_visible(),
+            PanelHandle::Overlay { visible, .. } => visible.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_visible(&self, shown: bool) {
+        if let PanelHandle::Overlay { visible, .. } = self {
+            visible.store(shown, Ordering::Relaxed);
+        }
+    }
+
+    pub fn open(&self) {
+        match self {
+            PanelHandle::Window(handle) => handle.open(),
+            PanelHandle::Overlay { slot, visible } => {
+                if let Some(handle) = slot.lock().ok().and_then(|guard| guard.clone()) {
+                    handle.show();
+                    handle.request_keys();
+                    visible.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn hide(&self) {
+        match self {
+            PanelHandle::Window(handle) => handle.hide(),
+            PanelHandle::Overlay { slot, visible } => {
+                if let Some(handle) = slot.lock().ok().and_then(|guard| guard.clone()) {
+                    handle.hide();
+                }
+                visible.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub struct State {
     pub usage: Option<Usage>,
     pub error: Option<String>,
@@ -118,7 +186,7 @@ pub struct State {
     pub key_source: Option<String>,
     pub launch_at_login: Option<rune::LoginItemStatus>,
     pub refresh_tx: Option<std::sync::mpsc::Sender<()>>,
-    pub app_handle: Option<AppHandle<State>>,
+    pub panel: Option<PanelHandle>,
     pub displays: Vec<DisplayInfo>,
     pub show_settings: bool,
     pub tray: Option<Arc<Mutex<Option<Tray>>>>,
@@ -136,7 +204,7 @@ fn loaded_state(usage: Option<Usage>, error: Option<String>) -> State {
         key_source: Some(r"C:\Users\me\.local\share\opencode\opencode.db".into()),
         launch_at_login: None,
         refresh_tx: None,
-        app_handle: None,
+        panel: None,
         displays: fake_displays(),
         show_settings: false,
         tray: None,
@@ -301,7 +369,7 @@ fn init() -> State {
         key_source: None,
         launch_at_login: None,
         refresh_tx: None,
-        app_handle: None,
+        panel: None,
         displays: Vec::new(),
         show_settings: false,
         tray: None,
@@ -767,9 +835,130 @@ fn attach_parent_console() {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PanelHost {
+    panel: PanelHandle,
+}
+
+#[cfg(target_os = "linux")]
+fn host_init() -> PanelHost {
+    PanelHost {
+        panel: PanelHandle::Overlay {
+            slot: Arc::new(Mutex::new(None)),
+            visible: Arc::new(AtomicBool::new(false)),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_view(_: &PanelHost, _: &mut rune::Cx<PanelHost>) -> rune::El {
+    rune::el()
+}
+
+#[cfg(target_os = "linux")]
+fn host_open_args(host: &mut PanelHost, launch: rune::LaunchArgs, _tx: &mut Tx) {
+    if launch.args.iter().any(|arg| arg == "--open") {
+        log_info("open_panel (open args)");
+        host.panel.update(|s: &mut State, _: &mut Tx| open_panel(s));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn on_panel_focus(s: &mut State, focused: bool, tx: &mut Tx) {
+    if !focused {
+        LAST_BLUR_MS.store(now_ms(), Ordering::Relaxed);
+        close_panel(s, tx);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn on_panel_displays(
+    s: &mut State,
+    _event: &rune::DisplayEvent,
+    displays: &[rune::Display],
+    _tx: &mut Tx,
+) {
+    s.displays = display_infos(displays);
+    open_if_pending(s);
+    sync_widget(s);
+    sync_menu(s);
+}
+
+/// Runs the panel as a layer-shell/override-redirect overlay so COSMIC keeps it on the panel edge.
+#[cfg(target_os = "linux")]
+fn run_panel_overlay(
+    refresh_tx: std::sync::mpsc::Sender<()>,
+    refresh_rx: Receiver<()>,
+    tray_slot: Arc<Mutex<Option<Tray>>>,
+) {
+    let panel_slot: Arc<Mutex<Option<OverlayHandle<State>>>> = Arc::new(Mutex::new(None));
+    let panel = PanelHandle::Overlay {
+        slot: panel_slot.clone(),
+        visible: Arc::new(AtomicBool::new(false)),
+    };
+    let initial = State {
+        panel: Some(panel.clone()),
+        refresh_tx: Some(refresh_tx.clone()),
+        tray: Some(tray_slot.clone()),
+        ..init()
+    };
+    let spec = OverlaySpec::new("OpenKodo", PANEL_SIZE, view::view)
+        .interactive(true)
+        .release_gpu_when_hidden()
+        .options(OverlayOptions {
+            placement: Some(OverlayPlacement::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: PANEL_SIZE.0,
+                height: PANEL_SIZE.1,
+            }),
+            display: DisplayTarget::Primary,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            ..Default::default()
+        })
+        .on_focus(on_panel_focus)
+        .on_displays(on_panel_displays)
+        .scenes(SCENES);
+    let mut app = App::new(AppSpec::<PanelHost> {
+        scenes: &[],
+        ..AppSpec::new("OpenKodo", PANEL_SIZE, host_init, host_view)
+    });
+    let overlay = app.overlay(spec, initial);
+    if let Ok(mut guard) = panel_slot.lock() {
+        *guard = Some(overlay);
+    }
+    let host_handle = app.handle();
+    let panel_for_host = panel.clone();
+    app = app
+        .init(move || PanelHost {
+            panel: panel_for_host.clone(),
+        })
+        .on_open_args(host_open_args)
+        .windowless();
+    if !rune::is_headless() {
+        let quit_handle = host_handle;
+        install_tray(
+            &panel,
+            Arc::new(move || quit_handle.quit()),
+            &tray_slot,
+            &refresh_tx,
+        );
+        spawn_worker(panel, tray_slot.clone(), refresh_rx);
+    }
+    app.run();
+    if let Ok(mut guard) = tray_slot.lock() {
+        guard.take();
+    }
+}
+
 fn main() {
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console();
+    PENDING_OPEN.store(
+        std::env::args().any(|a| a == "--open"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -809,14 +998,20 @@ fn main() {
     let (refresh_tx, refresh_rx) = channel::<()>();
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
+    #[cfg(target_os = "linux")]
+    {
+        run_panel_overlay(refresh_tx, refresh_rx, tray_slot);
+        return;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
     let mut app = App::new(AppSpec::<State> {
         scenes: SCENES,
         ..AppSpec::new("OpenKodo", PANEL_SIZE, init, view::view)
     });
     let handle = app.handle();
-    // On Linux the panel applet mode draws the widget inside the COSMIC panel; the standalone
-    // app only keeps the tray icon and its panel window.
-    let widget_handle = if headless || cfg!(target_os = "linux") {
+    let widget_handle = if headless {
         None
     } else {
         Some(anytaskbar::TaskbarWidget::install(
@@ -833,7 +1028,7 @@ fn main() {
             loading: true,
             history: history::load_history(),
             settings: history::load_settings(),
-            app_handle: Some(handle_for_state.clone()),
+            panel: Some(PanelHandle::Window(handle_for_state.clone())),
             refresh_tx: Some(refresh_for_state.clone()),
             tray: Some(tray_for_state.clone()),
             widget: widget_for_state.clone(),
@@ -864,6 +1059,7 @@ fn main() {
                 let infos = display_infos(displays);
                 displays_handle.update(move |s: &mut State, _: &mut Tx| {
                     s.displays = infos;
+                    open_if_pending(s);
                     sync_widget(s);
                     sync_menu(s);
                 });
@@ -881,12 +1077,16 @@ fn main() {
     if !headless {
         // `windowless()` never presents a first frame, so `on_ready` does not fire; build the
         // tray here on the main thread, like the Rune background example.
-        install_tray(&handle, &tray_slot, &refresh_tx);
-        spawn_worker(handle.clone(), tray_slot.clone(), refresh_rx);
+        let panel = PanelHandle::Window(handle.clone());
+        let quit_handle = handle.clone();
+        install_tray(
+            &panel,
+            Arc::new(move || quit_handle.quit()),
+            &tray_slot,
+            &refresh_tx,
+        );
+        spawn_worker(panel, tray_slot.clone(), refresh_rx);
         app = app.windowless();
-        if std::env::args().any(|a| a == "--open") {
-            handle.update(|s: &mut State, _: &mut Tx| open_panel(s));
-        }
     }
 
     app.run();
@@ -894,14 +1094,17 @@ fn main() {
     if let Ok(mut guard) = tray_slot.lock() {
         guard.take();
     }
+    }
 }
 
 fn install_tray(
-    handle: &AppHandle<State>,
+    panel: &PanelHandle,
+    quit: Arc<dyn Fn() + Send + Sync>,
     tray_slot: &Arc<Mutex<Option<Tray>>>,
     refresh: &std::sync::mpsc::Sender<()>,
 ) {
-    let app_for_cb = handle.clone();
+    let panel_for_cb = panel.clone();
+    let quit_for_cb = quit.clone();
     let slot_for_cb = tray_slot.clone();
     let refresh_for_cb = refresh.clone();
     let initial_settings = history::load_settings();
@@ -925,32 +1128,32 @@ fn install_tray(
                 // The click that just hid the panel through focus loss: keep it hidden.
                 return;
             }
-            if app_for_cb.is_visible() {
-                app_for_cb.hide();
+            if panel_for_cb.is_visible() {
+                panel_for_cb.hide();
             } else {
                 let _ = refresh_for_cb.send(());
-                app_for_cb.update(|s: &mut State, _: &mut Tx| open_panel(s));
+                panel_for_cb.update(|s: &mut State, _: &mut Tx| open_panel(s));
             }
             let _ = &slot_for_cb;
         }
         TrayEvent::ThemeChanged(_) => {
-            app_for_cb.update(|s: &mut State, _: &mut Tx| sync_widget(s));
+            panel_for_cb.update(|s: &mut State, _: &mut Tx| sync_widget(s));
         }
         TrayEvent::Menu(id) => {
             log_info(&format!("tray: Menu {id}"));
             match id.as_str() {
                 "open" => {
                     let _ = refresh_for_cb.send(());
-                    app_for_cb.update(|s: &mut State, _: &mut Tx| open_panel(s));
+                    panel_for_cb.update(|s: &mut State, _: &mut Tx| open_panel(s));
                 }
                 "refresh" => {
                     let _ = refresh_for_cb.send(());
                 }
-                "quit" => app_for_cb.quit(),
+                "quit" => quit_for_cb(),
                 "noop" => {}
                 other => {
                     let id = other.to_string();
-                    app_for_cb.update(move |s: &mut State, _: &mut Tx| menu_action(s, &id));
+                    panel_for_cb.update(move |s: &mut State, _: &mut Tx| menu_action(s, &id));
                 }
             }
         }
@@ -1001,13 +1204,20 @@ pub fn selected_display_key(s: &State) -> Option<String> {
 /// Top-left corner of the panel in physical desktop pixels, from the work area of the chosen
 /// display (which excludes the taskbar on Windows).
 pub fn panel_origin(s: &State) -> (i32, i32) {
-    panel_origin_for_edge(s, std::env::var(PANEL_EDGE_ENV).ok().as_deref())
+    let edge = std::env::var(PANEL_EDGE_ENV).ok();
+    let band = std::env::var(PANEL_HEIGHT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok());
+    panel_origin_for_edge(s, edge.as_deref(), band)
 }
 
-fn panel_origin_for_edge(s: &State, edge: Option<&str>) -> (i32, i32) {
-    let (wx, wy, ww, wh, scale) = match chosen_display(s) {
-        Some(d) => (d.work_x, d.work_y, d.work_w, d.work_h, d.scale),
-        None => (0.0, 0.0, 1920.0, 1040.0, 1.0),
+fn panel_origin_for_edge(s: &State, edge: Option<&str>, band: Option<f64>) -> (i32, i32) {
+    let (wx, wy, ww, wh, px, py, sw, sh, scale) = match chosen_display(s) {
+        Some(d) => (
+            d.work_x, d.work_y, d.work_w, d.work_h, d.pos_x, d.pos_y, d.size_w, d.size_h,
+            d.scale,
+        ),
+        None => (0.0, 0.0, 1920.0, 1040.0, 0.0, 0.0, 1920.0, 1080.0, 1.0),
     };
     let pw = PANEL_SIZE.0 as f64 * scale;
     let ph = PANEL_SIZE.1 as f64 * scale;
@@ -1022,15 +1232,51 @@ fn panel_origin_for_edge(s: &State, edge: Option<&str>) -> (i32, i32) {
         AlignY::Center => wy + (wh - ph) / 2.0,
         AlignY::Bottom => wy + wh - ph - gap,
     };
-    // An applet on a COSMIC panel sits on that edge; keep the panel window against it.
+    // An applet on a COSMIC panel sits on that edge; keep the panel window against it. The work
+    // area may already exclude the panel, so add the band only when it still covers the edge.
+    let band = band.unwrap_or(0.0) * scale;
     match edge {
-        Some("Top") => y = wy + gap,
-        Some("Bottom") => y = wy + wh - ph - gap,
-        Some("Left") => x = wx + gap,
-        Some("Right") => x = wx + ww - pw - gap,
+        Some("Top") => y = if wy > py { wy } else { py + band } + gap,
+        Some("Bottom") => y = if wy + wh < py + sh { wy + wh } else { py + sh - band } - ph - gap,
+        Some("Left") => x = if wx > px { wx } else { px + band } + gap,
+        Some("Right") => x = if wx + ww < px + sw { wx + ww } else { px + sw - band } - pw - gap,
         _ => {}
     }
     (x.round() as i32, y.round() as i32)
+}
+
+/// Moves the panel to physical desktop pixels: window position or overlay placement.
+fn place_panel(handle: &PanelHandle, s: &State, x: i32, y: i32) {
+    match handle {
+        PanelHandle::Window(window) => window.set_position((x, y)),
+        PanelHandle::Overlay { slot, .. } => {
+            let Some(overlay) = slot.lock().ok().and_then(|guard| guard.clone()) else {
+                return;
+            };
+            let Some(display) = chosen_display(s) else {
+                return;
+            };
+            let target = display
+                .native
+                .map(DisplayTarget::Native)
+                .unwrap_or(DisplayTarget::Primary);
+            overlay.set_display(target);
+            overlay.set_placement(Some(OverlayPlacement::Rect {
+                x: ((x as f64 - display.pos_x) / display.scale) as f32,
+                y: ((y as f64 - display.pos_y) / display.scale) as f32,
+                width: PANEL_SIZE.0,
+                height: PANEL_SIZE.1,
+            }));
+        }
+    }
+}
+
+/// Hides the panel and records that it is closed.
+pub fn close_panel(s: &mut State, tx: &mut Tx) {
+    if let Some(panel) = &s.panel {
+        panel.set_visible(false);
+    }
+    tx.close_window();
 }
 
 /// Moves the open panel when the position or screen settings change in the settings page.
@@ -1038,9 +1284,9 @@ pub fn apply_position(s: &State) {
     if s.displays.is_empty() {
         return;
     }
-    if let Some(handle) = &s.app_handle {
+    if let Some(handle) = &s.panel {
         let (x, y) = panel_origin(s);
-        handle.set_position((x, y));
+        place_panel(handle, s, x, y);
     }
     sync_widget(s);
 }
@@ -1169,7 +1415,7 @@ pub(crate) fn make_widget_state(
 
 fn build_widget_state(s: &State) -> anytaskbar::WidgetState {
     let lang = state_lang(s);
-    let on_press: Option<anytaskbar::OnPress> = s.app_handle.clone().map(|handle| {
+    let on_press: Option<anytaskbar::OnPress> = s.panel.clone().map(|handle| {
         Arc::new(move || {
             handle.update(|s: &mut State, _: &mut Tx| open_panel_from_widget(s));
         }) as anytaskbar::OnPress
@@ -1246,16 +1492,26 @@ pub fn panel_origin_at_widget(s: &State) -> Option<(i32, i32)> {
     Some((x.round() as i32, y.round() as i32))
 }
 
+/// Opens the panel requested by `--open` once the UI thread knows the displays.
+fn open_if_pending(s: &mut State) {
+    if PENDING_OPEN.load(std::sync::atomic::Ordering::Relaxed) && !s.displays.is_empty() {
+        PENDING_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+        open_panel(s);
+    }
+}
+
 fn open_panel(s: &mut State) {
     log_info("open_panel");
     sync_displays(s);
     s.show_settings = false;
     sync_menu(s);
-    if let Some(handle) = s.app_handle.clone() {
-        if !s.displays.is_empty() {
-            let (x, y) = panel_origin(s);
-            handle.set_position((x, y));
-        }
+    if s.displays.is_empty() {
+        PENDING_OPEN.store(true, Ordering::Relaxed);
+        return;
+    }
+    if let Some(handle) = s.panel.clone() {
+        let (x, y) = panel_origin(s);
+        place_panel(&handle, s, x, y);
         handle.open();
     }
 }
@@ -1266,13 +1522,9 @@ pub fn open_panel_from_widget(s: &mut State) {
     sync_displays(s);
     s.show_settings = false;
     sync_menu(s);
-    if let Some(handle) = s.app_handle.clone() {
-        if let Some((x, y)) = panel_origin_at_widget(s) {
-            handle.set_position((x, y));
-        } else if !s.displays.is_empty() {
-            let (x, y) = panel_origin(s);
-            handle.set_position((x, y));
-        }
+    if let Some(handle) = s.panel.clone() {
+        let (x, y) = panel_origin_at_widget(s).unwrap_or_else(|| panel_origin(s));
+        place_panel(&handle, s, x, y);
         handle.open();
     }
 }
@@ -1347,11 +1599,15 @@ fn api_error(err: &FetchError, lang: Lang) -> String {
     }
 }
 
-fn spawn_worker(handle: AppHandle<State>, tray_slot: Arc<Mutex<Option<Tray>>>, rx: Receiver<()>) {
+fn spawn_worker(handle: PanelHandle, tray_slot: Arc<Mutex<Option<Tray>>>, rx: Receiver<()>) {
     let spawned = std::thread::Builder::new().name("quota-poll".into()).spawn(move || {
         if let Err(err) = rune_notify::register(&Identity::new(APP_ID, "OpenKodo")) {
             eprintln!("openkodo-quota: notification register ignoré: {err}");
         }
+        handle.update(|s: &mut State, _: &mut Tx| {
+            sync_displays(s);
+            open_if_pending(s);
+        });
         let mut history = history::load_history();
         let mut alerts = history::load_alert_state();
         let login_status = rune::login_item::status_with(
@@ -1423,6 +1679,7 @@ fn spawn_worker(handle: AppHandle<State>, tray_slot: Arc<Mutex<Option<Tray>>>, r
                 }
                 // Runs on the UI thread, where `rune::displays()` knows the connected screens.
                 sync_displays(s);
+                open_if_pending(s);
                 sync_widget(s);
                 if !s.displays.is_empty() && !DISPLAYS_LOGGED.swap(true, Ordering::Relaxed) {
                     let names: Vec<String> = s
@@ -1684,20 +1941,24 @@ mod tests {
         s.settings.align_x = AlignX::End;
         s.settings.align_y = AlignY::Bottom;
 
-        // Top panel: the window sits just below the top bar, keeping the horizontal alignment.
+        // Top panel (32 pt): the window sits just below the top bar, keeping the horizontal alignment.
         assert_eq!(
-            panel_origin_for_edge(&s, Some("Top")),
-            (1920 - 360 - 8, 8)
+            panel_origin_for_edge(&s, Some("Top"), Some(32.0)),
+            (1920 - 360 - 8, 40)
         );
+        // The fake work area already stops above the bottom edge, so do not add the band twice.
         assert_eq!(
-            panel_origin_for_edge(&s, Some("Bottom")),
+            panel_origin_for_edge(&s, Some("Bottom"), Some(32.0)),
             (1920 - 360 - 8, 1032 - 652 - 8)
         );
 
         s.settings.align_x = AlignX::Start;
         s.settings.align_y = AlignY::Top;
-        assert_eq!(panel_origin_for_edge(&s, Some("Left")), (8, 8));
-        assert_eq!(panel_origin_for_edge(&s, Some("Right")), (1920 - 360 - 8, 8));
+        assert_eq!(panel_origin_for_edge(&s, Some("Left"), Some(32.0)), (40, 8));
+        assert_eq!(
+            panel_origin_for_edge(&s, Some("Right"), Some(32.0)),
+            (1920 - 32 - 360 - 8, 8)
+        );
     }
 
     #[test]
